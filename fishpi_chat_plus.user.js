@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         鱼排聊天增强
 // @namespace    https://fishpi.cn
-// @version      1.0.9
+// @version      1.0.11
 // @description  新版聊天室增强：快捷消息按钮、表情包增强、语录记事本（全新重构版）
 // @author       muli
 // @match        https://new.fishpi.cn/cr
@@ -15,6 +15,27 @@
 // ==/UserScript==
 
 // 更新
+// 2026-12-23 v1.0.11 旧版小尾巴移植回归（与官方账号级小尾巴独立并存，都开则都显示）：
+//   发送时消息末尾拼 '\n\n\n>  ' + 尾巴文本（一比一旧版格式，md 原样进 content、超链接渲染后可点）；
+//   一比一保留预设 9 款（含"防小黑屋专用/搞怪验证码"随机数趣味款）、自定义 md、排除规则
+//   （开关关/空消息/已含自己尾巴文本/机器人指令前缀）；配置沿用旧版 xwb_* 键位（云端+本地双写、
+//   云端优先、每次发送现读），装过旧版脚本的存量配置自动继承、旧版面板改动实时生效；
+//   发送前剥离流水线"清掉他的换我的"：①官方引用块（##### 引用…"跳转至原消息"）内递归剥被引用者的
+//   旧尾巴（官方双击引用/引用消息包 content 原文不去尾巴，引用块又可能不在消息末尾）——
+//   签名+位置+层级+两空行分隔四重探查防误伤正文引用；②消息末尾剥本人层级旧尾巴（修复尾换行时
+//   剥不动、多行尾巴只剥首行两个漏洞，复读/整条粘贴场景）；③再追加自己的尾巴；
+//   ⭐收藏入记事本同样先剥离；按钮配置界面改三列并排（按钮列表/JSON 配置/小尾巴配置），
+//   三区块滚动条各自独立（原整体滚动，按钮一多 JSON 框就飞出视野），窄屏(<900px)改纵向堆叠
+//   （2026-12-23 续修真机 #1#2：剥/加全失效——油猴沙箱 window.fetch 不透传页面 main world，
+//   钩子对应用原生发送/复读从未生效（token 捕获同理失灵，refresh 兜底静默顶着没暴露）；
+//   改 window+unsafeWindow 双补丁同一 hooked 函数防重复包，token 捕获与尾巴处理拆两个 try
+//   不再连坐，处理异常改显性 console.warn；带 TAIL_DEBUG 诊断埋点，链路确认后关闭；
+//   同日按用户纠错定稿引用尾巴语义：保留旧版逻辑「只去掉末尾小尾巴」——撤掉引用块逐层递归剥，
+//   只剥消息末尾那条（任意层级签名「>  」，官方引用包一层的「> >  」同剥），引用体内部/嵌套层级
+//   原样不动；替换分支（剥到了尾巴）无条件换上自己的（旧版 wb_keyword 语义，不做排除检查））
+// 2026-11-24 v1.0.10 消息总线合批 rAF→setTimeout（30ms）：rAF 在页面隐藏（切走标签页/最小化）时完全冻结，
+//   hub 停止广播 fpcp:chat-msg，订阅方（消息云）后台收不到消息、浏览器通知必须停留在页面才弹；
+//   改用 setTimeout 后台照常合批广播，本脚本自身各模块（按钮注入等）一并受益
 // 2026-11-20 v1.0.9 装订位可自定义（侧栏顺序用户可自定义，定死"清风明月上面"会错位）：
 //   装订后拖动条恢复可用，在侧栏列容器（.chat-sidebar）内拖动换位——插入指示线显示落点，不跟手位移零布局抖动；
 //   换位后记锚点（在哪个模块之后/最前，用原生 data-sidebar-module 模块 id），刷新/重渲染后按锚点找回；
@@ -94,7 +115,7 @@
     // ================== 常量 ==================
     const API_BASE = 'https://fishpi.cn';
     const CLIENT_US = "Web/沐里爱睡觉";
-    const VERSION_US = "v1.0.9";
+    const VERSION_US = "v1.0.11";
     const CLIENT_TAG = CLIENT_US + VERSION_US;
     const NS = 'fpcp_';                   // localStorage 前缀
     const DEFAULT_POSITION = { x: 20, y: 20 };
@@ -268,15 +289,157 @@
         }
     };
 
-    // ================== 旧版小尾巴剥离 ==================
-    // 旧版脚本小尾巴签名：消息末尾「> + 两个空格」开头的行（被引用包裹后形如 「> >  文本」）
-    const OLD_TAIL_LINE = /^(?:> )*> {2}/;
-    function stripOldTail(content) {
-        const lines = String(content ?? '').split('\n');
-        let end = lines.length;
-        while (end > 0 && OLD_TAIL_LINE.test(lines[end - 1])) end--;
-        if (end === lines.length) return String(content ?? '');
-        return lines.slice(0, end).join('\n').replace(/\s+$/, '');
+    // ================== 旧版小尾巴（v1.0.11 移植回归） ==================
+    // 一比一移植 quick_functions 的小尾巴：发送时在消息末尾拼 '\n\n\n>  ' + 尾巴文本
+    // （md 原样进 content，超链接等渲染后可点）；与官方账号级小尾巴互不干扰，都开则都显示。
+    // 配置沿用旧版 xwb_* 键位（见 TailStore），装过旧版脚本的存量配置自动继承。
+    //
+    // 发送前流水线（旧版逻辑一比一，2026-12-23 按用户纠正当轮定稿）：
+    //   ① 只去掉「消息末尾」那条小尾巴——任意引用层级的签名行「> 」（> + 两空格，官方引用包一层后
+    //      形如「> >  文本」同样命中）+ 懒延续行整段剥。引用体内部/嵌套层级一律不动
+    //      （不逐层处理：引用里再引用留下的深层尾巴原样保留，用户明确要"只去掉末尾小尾巴"）
+    //   ② 追加自己的尾巴：若 ① 剥掉了尾巴（"替换"分支）→ 无条件换成自己的（旧版 wb_keyword
+    //      分支语义，不做排除检查）；否则走旧版排除规则（空消息/已含自己尾巴文本/机器人指令前缀）
+    // 「正常的」探查 = 签名格式 + 位置（消息末尾）+ ≥2 空白行分隔（\n\n\n 旧版 append 格式）+
+    // 尾巴块后无正文，防误伤正文里手打的引用行；探查不过原样不动。
+    const TAIL_DEBUG = false;   // 诊断埋点（2026-12-23 真机排障用，链路确认后改 false）
+
+    /*TAIL-TEST-BEGIN*/
+    // —— 以下为纯函数（node mock 自测直接抽取此段执行，勿在此段外引闭包变量）——
+    const BOT_PREFIXES = ['凌 ', '鸽 ', '小冰 ', '冰冰 ', '点歌 ', 'TTS ', '朗读 '];
+    const SUFFIX_OPTIONS = [
+        '时光清浅处，一步一安然。',
+        '沐里天下第一！！！。',
+        '我是小尾巴，别动我。',
+        '防小黑屋专用',
+        '搞怪验证码',
+        '胸有丘壑，眼存山河。',
+        '但行好事，莫问前程。',
+        '愿有岁月可回首，且以深情共白头。',
+        '人间烟火气，最抚凡人心。'
+    ];
+
+    // 尾巴签名行：任意引用层级 + 「> 」标记（> + 两空格）——旧版 append 格式 '\n\n\n>  ' 的「>  」；
+    // 官方引用把原文逐行包一层 '> '，被引用者尾巴因此形如「> >  文本」，同一正则命中
+    const TAIL_LINE_RE = /^(?:> )*> {2}/;
+    // 空白引用行（任意层级：空行 / '>' / '> ' 包裹的空行）
+    const TAIL_BLANK_RE = /^(?:> )*>?\s*$/;
+
+    function getRandomInt(min, max) {
+        return Math.floor(Math.random() * (max - min + 1)) + min;
+    }
+
+    // 预设款文本（"防小黑屋专用/搞怪验证码"为随机数趣味款，每次生成）
+    function tailPresetText(index) {
+        const t = SUFFIX_OPTIONS[index] || SUFFIX_OPTIONS[0];
+        if (t === '防小黑屋专用') return '===【' + getRandomInt(100000, 999999) + '】===';
+        if (t === '搞怪验证码') return '您的验证码是：' + getRandomInt(100000, 999999);
+        return t;
+    }
+
+    // ① 消息末尾剥尾巴（旧版逻辑：只去掉末尾小尾巴，任意引用层级都认）：
+    // 签名行 + 懒延续行（多行自定义尾巴第二行起，与签名行同引用层级）一路到消息末尾整段剥；
+    // ≥2 空白行分隔（旧版 append 格式 \n\n\n）+ 尾巴块后无正文才认定"正常"，防误伤手打引用；
+    // 未命中原样返回不动（含尾随空白）。官方引用 suffix 自带尾换行一并容忍。
+    function stripMessageTail(content) {
+        const c = String(content ?? '');
+        const lines = c.split('\n');
+        let sig = -1, run = 0;
+        for (let i = 0; i < lines.length; i++) {
+            if (TAIL_BLANK_RE.test(lines[i])) { run++; continue; }
+            if (run >= 2 && TAIL_LINE_RE.test(lines[i])) sig = i;
+            run = 0;
+        }
+        if (sig < 0) return c;
+        // 懒延续行层级 = 签名行里「>  」标记前的引用前缀层数（m[0] = k×'> ' + '>  '）
+        const k = (TAIL_LINE_RE.exec(lines[sig])[0].length - 3) / 2;
+        const contRe = new RegExp('^(?:> ){' + k + '}\\S');
+        let end = sig + 1;
+        while (end < lines.length && !TAIL_BLANK_RE.test(lines[end]) && contRe.test(lines[end])) end++;
+        for (let i = end; i < lines.length; i++) {
+            if (!TAIL_BLANK_RE.test(lines[i])) return c;   // 尾巴块后面还有正文 → 非末尾小尾巴
+        }
+        const out = lines.slice(0, sig);
+        while (out.length && TAIL_BLANK_RE.test(out[out.length - 1])) out.pop();   // 分隔空行随尾巴收掉
+        return out.join('\n').replace(/\s+$/, '');
+    }
+
+    // 剥离主入口（⭐收藏入记事本也用它：只剥不加）
+    function stripTails(content) {
+        return stripMessageTail(content);
+    }
+
+    // ② 追加自己的尾巴（tailText 每次发送只取一次，随机款固定本次）：
+    // replaced=true（替换分支，末尾剥掉了别人的尾巴）→ 无条件换上自己的；
+    // 否则走旧版排除规则：空消息 / 已含自己尾巴文本 / 机器人指令前缀
+    function appendOwnTail(content, tailText, replaced) {
+        const c = String(content ?? '');
+        if (!tailText) return c;
+        if (!c.trim()) return c;
+        if (!replaced) {
+            if (c.includes(tailText)) return c;
+            const t = c.trim();
+            for (const p of BOT_PREFIXES) if (t.startsWith(p)) return c;
+        }
+        return c + '\n\n\n>  ' + tailText;
+    }
+
+    // 发送链路总入口：先剥后加（剥到了尾巴 = 替换分支）
+    function applyTailPipeline(content, opts) {
+        const c = String(content ?? '');
+        const stripped = stripMessageTail(c);
+        const replaced = stripped !== c;
+        if (opts && opts.enabled) return appendOwnTail(stripped, opts.tailText, replaced);
+        return stripped;
+    }
+    /*TAIL-TEST-END*/
+
+    // —— 尾巴配置存取（沿用旧版 xwb_* 键位：云端+本地双写、云端优先，兼容旧版脚本存量配置） ——
+    const TailStore = {
+        set(key, val) {
+            const data = (typeof val === 'object' && val !== null) ? JSON.stringify(val) : String(val);
+            try { if (typeof cloudStorage !== 'undefined') cloudStorage.setItem(key, data); } catch (e) { }
+            try { localStorage.setItem(key, data); } catch (e) { }
+        },
+        get(key) {
+            let data = null;
+            try {
+                if (typeof cloudStorage !== 'undefined') {
+                    data = cloudStorage.getItem(key);
+                    if (data && typeof data === 'object') data = JSON.stringify(data);
+                }
+            } catch (e) { }
+            if (data == null || data === '' || data === 'undefined' || data === '{}' || data === '[]') {
+                try { data = localStorage.getItem(key); } catch (e) { data = null; }
+                // 本地存在云端缺失 → 回写云端（旧版 muliSpecialStorage 同款语义）
+                if (data && data !== 'undefined' && typeof cloudStorage !== 'undefined') {
+                    try { cloudStorage.setItem(key, data); } catch (e) { }
+                }
+            }
+            if (data == null || data === '' || data === 'undefined') return null;
+            return typeof data === 'object' ? JSON.stringify(data) : String(data);
+        },
+        del(key) {
+            try { if (typeof cloudStorage !== 'undefined') cloudStorage.removeItem(key); } catch (e) { }
+            try { localStorage.removeItem(key); } catch (e) { }
+        }
+    };
+
+    function tailEnabled() {
+        try { return JSON.parse(TailStore.get('xwb_flag')) === true; } catch (e) { return false; }
+    }
+    function isCustomSuffix() {
+        return TailStore.get('xwb_is_custom_suffix') === 'true';
+    }
+    function getCurrentSuffixIndex() {
+        const index = parseInt(TailStore.get('xwb_suffix_index'));
+        return isNaN(index) || index < 0 || index >= SUFFIX_OPTIONS.length ? 0 : index;
+    }
+    // 当前尾巴文本：自定义（开关开且非空）优先，否则预设款（旧版 getCurrentSuffixText 一比一）
+    function getCurrentSuffixText() {
+        const custom = TailStore.get('xwb_custom_suffix');
+        if (isCustomSuffix() && custom) return custom;
+        return tailPresetText(getCurrentSuffixIndex());
     }
 
     // ================== Idempotency-Key ==================
@@ -368,7 +531,7 @@
             return j.data;
         },
 
-        // 发送聊天消息（content 尾部旧尾巴会在 fetch 钩子里统一剥离）
+        // 发送聊天消息（小尾巴流水线在 fetch 钩子里统一处理：剥旧尾巴 + 按开关追加自己的）
         send(content) {
             return this.req('/api/v3/chat/messages', {
                 method: 'POST',
@@ -436,47 +599,77 @@
     };
 
     // ================== fetch 钩子（集中唯一的侵入点） ==================
-    // 1) 发消息时剥离内容尾部的旧版 md 引用小尾巴
+    // 1) 发消息走小尾巴流水线：先剥旧尾巴（引用块内递归 + 消息末尾）再按开关追加自己的
     // 2) 捕获应用自身请求里的 Bearer token（refresh 直调失败时的兜底）
+    //
+    // ⚠ 沙箱陷阱（2026-12-23 真机事故：v1.0.11 首发剥/加全失效）：油猴沙箱里 window.fetch = x
+    //   不一定透传到页面 main world，应用（页面上下文）的 fetch 走不到钩子 → 原生发送/复读/引用
+    //   的剥尾巴全部失效（token 捕获同理失灵，只是 refresh 兜底静默顶着没暴露）。必须同时补丁
+    //   unsafeWindow.fetch（页面真身），两处挂同一个 hooked 函数、__fpcpTailHook 标记防重复包；
+    //   token 捕获与尾巴处理拆成两个 try——捕获异常不再连坐处理段。
     function installFetchHook() {
-        const origFetch = window.fetch;
-        window.fetch = function (input, init) {
+        const targets = [];
+        try {
+            if (typeof unsafeWindow !== 'undefined' && unsafeWindow && typeof unsafeWindow.fetch === 'function') targets.push(unsafeWindow);
+        } catch (e) { }
+        targets.push(window);
+        let origFetch = null;
+        for (const t of targets) {
+            if (t && typeof t.fetch === 'function' && !t.fetch.__fpcpTailHook) { origFetch = t.fetch; break; }
+        }
+        if (!origFetch) return;   // 已装过（重复 init）或无可包对象
+
+        const hooked = function (input, init) {
+            // —— 捕获 token（独立 try，不连坐尾巴处理） ——
             try {
-                // 捕获 token
                 let auth = null;
                 if (init && init.headers) {
-                    const h = new Headers(init.headers);
-                    auth = h.get('Authorization');
+                    auth = new Headers(init.headers).get('Authorization');
                 } else if (input && typeof input.headers !== 'undefined') {
-                    try { auth = new Headers(input.headers).get('Authorization'); } catch (e) { }
+                    auth = new Headers(input.headers).get('Authorization');
                 }
                 if (auth && auth.startsWith('Bearer ')) {
                     Api._token = auth.slice(7);
                     announceToken(Api._token);
                 }
+            } catch (e) { }
 
-                // 发消息去旧尾巴
+            // —— 发消息：小尾巴流水线（剥旧尾巴 + 开启时追加自己的；配置每次发送现读，云端改动即时生效） ——
+            try {
                 const url = typeof input === 'string' ? input : (input && input.url) || '';
                 const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
                 if (method === 'POST' && /\/api\/v3\/chat\/messages\/?$/.test(url) && init && typeof init.body === 'string') {
                     const body = JSON.parse(init.body);
                     if (body && typeof body.content === 'string') {
-                        const stripped = stripOldTail(body.content);
-                        if (stripped !== body.content) {
-                            body.content = stripped;
+                        const before = body.content;
+                        const enabled = tailEnabled();
+                        const next = applyTailPipeline(before, {
+                            enabled: enabled,
+                            tailText: enabled ? getCurrentSuffixText() : ''
+                        });
+                        if (next !== before) {
+                            body.content = next;
                             init = Object.assign({}, init, { body: JSON.stringify(body) });
+                        }
+                        if (TAIL_DEBUG) {
                         }
                     }
                 }
             } catch (e) {
-                // 钩子内部异常不影响原始请求
+                console.warn('[fpcp] 尾巴处理异常', e);   // 显性化，不再静默吞掉
             }
             return origFetch.call(this, input, init);
         };
+        hooked.__fpcpTailHook = true;
+        for (const t of targets) {
+            try {
+                if (!t.fetch || !t.fetch.__fpcpTailHook) t.fetch = hooked;
+            } catch (e) { }
+        }
     }
 
     // ================== MessageWatcher（全脚本唯一消息监听单例） ==================
-    // 唯一一个 MutationObserver + rAF 合批；所有需要感知 DOM 的模块共用这一个监听线程
+    // 唯一一个 MutationObserver + setTimeout 合批；所有需要感知 DOM 的模块共用这一个监听线程
     const MessageWatcher = (() => {
         const handlers = [];          // { id, fn }
         let pending = new Set();      // 待处理的新增节点
@@ -499,7 +692,9 @@
             pending.add(node);
             if (!scheduled) {
                 scheduled = true;
-                requestAnimationFrame(flush);
+                // setTimeout 合批而非 rAF：rAF 在页面隐藏（切走标签页/最小化）时完全冻结，
+                // hub 会停止广播 fpcp:chat-msg，订阅方（消息云等）后台收不到消息、漏弹通知
+                setTimeout(flush, 30);
             }
         }
 
@@ -737,7 +932,7 @@
             if (!info || !info.id) return;
             try {
                 const msg = await Api.getMessage(info.id);
-                const content = stripOldTail(msg.content || '');
+                const content = stripTails(msg.content || '');
                 if (!content.trim()) {
                     toast('消息内容为空，无法收藏');
                     return;
@@ -2023,6 +2218,9 @@
             });
             body.appendChild(jsonWrap);
 
+            // 右右栏：小尾巴配置（旧版一比一四件套 + 预览，随顶部「保存」统一保存）
+            body.appendChild(this.buildTailPanel());
+
             panel.appendChild(body);
             overlay.appendChild(panel);
 
@@ -2034,6 +2232,79 @@
             document.body.appendChild(overlay);
             // 挂载后重建定位栏（构建期 renderNav 可能因元素未挂载而跳过）
             this.renderNav();
+            this.updateTailPreview();
+        },
+
+        // —— 小尾巴配置区块（一比一移植旧版设置面板四件套，UI 沿用本面板统一风格） ——
+        buildTailPanel() {
+            const wrap = el('div', { class: 'fpcp-editor-tail' });
+            wrap.appendChild(el('div', { class: 'fpcp-editor-list-title', text: '小尾巴配置（与官方小尾巴独立）' }));
+
+            const enable = el('input', { type: 'checkbox', id: 'fpcp-tail-enabled' });
+            enable.checked = tailEnabled();
+            wrap.appendChild(el('div', { class: 'fpcp-tail-row' }, [el('span', { text: '启用小尾巴' }), enable]));
+
+            const preset = el('select', { id: 'fpcp-tail-preset' });
+            SUFFIX_OPTIONS.forEach((t, i) => preset.appendChild(el('option', { value: String(i), text: t })));
+            preset.value = String(getCurrentSuffixIndex());
+            wrap.appendChild(el('div', { class: 'fpcp-edit-field' }, [el('span', { text: '预设小尾巴' }), preset]));
+
+            const custom = el('textarea', {
+                id: 'fpcp-tail-custom', class: 'fpcp-edit-code', rows: 3,
+                placeholder: '自定义小尾巴，支持 markdown（超链接等渲染后可点）'
+            });
+            custom.value = TailStore.get('xwb_custom_suffix') || '';
+            wrap.appendChild(el('div', { class: 'fpcp-edit-field' }, [el('span', { text: '自定义小尾巴（md）' }), custom]));
+
+            const customOn = el('input', { type: 'checkbox', id: 'fpcp-tail-custom-on' });
+            customOn.checked = isCustomSuffix();
+            wrap.appendChild(el('div', { class: 'fpcp-tail-row' }, [el('span', { text: '使用自定义小尾巴' }), customOn]));
+
+            wrap.appendChild(el('div', { class: 'fpcp-edit-field' }, [
+                el('span', { text: '当前预览' }),
+                el('div', { id: 'fpcp-tail-preview', class: 'fpcp-tail-preview' })
+            ]));
+
+            wrap.appendChild(el('div', {
+                class: 'fpcp-req-hint',
+                text: '随顶部「保存」统一保存。发送时以旧版格式拼在消息末尾（md 原样渲染）；引用别人消息时自动清掉对方小尾巴、换成自己的。'
+            }));
+
+            wrap.addEventListener('input', () => this.updateTailPreview());
+            wrap.addEventListener('change', () => this.updateTailPreview());
+            return wrap;
+        },
+
+        // 预览文本（按面板控件当前值实时计算，不落存储）
+        tailPreviewText() {
+            const customOn = document.getElementById('fpcp-tail-custom-on');
+            const custom = document.getElementById('fpcp-tail-custom');
+            const preset = document.getElementById('fpcp-tail-preset');
+            if (!customOn || !custom || !preset) return '';
+            if (customOn.checked && custom.value.trim()) return custom.value.trim();
+            return tailPresetText(parseInt(preset.value) || 0);
+        },
+
+        updateTailPreview() {
+            const p = document.getElementById('fpcp-tail-preview');
+            if (p) p.textContent = this.tailPreviewText();
+        },
+
+        // 小尾巴配置落存储（旧版键位语义一比一：用自定义时存 custom，否则存预设索引）
+        saveTail() {
+            const enable = document.getElementById('fpcp-tail-enabled');
+            if (!enable) return;
+            const customOn = document.getElementById('fpcp-tail-custom-on');
+            const custom = document.getElementById('fpcp-tail-custom');
+            const preset = document.getElementById('fpcp-tail-preset');
+            TailStore.set('xwb_flag', !!enable.checked);
+            if (customOn && customOn.checked) {
+                TailStore.set('xwb_is_custom_suffix', 'true');
+                TailStore.set('xwb_custom_suffix', (custom ? custom.value : '').trim());
+            } else {
+                TailStore.del('xwb_is_custom_suffix');
+                TailStore.set('xwb_suffix_index', String(preset ? preset.value : '0'));
+            }
         },
 
         // 渲染按钮列表（含子按钮展开、表单编辑、拖拽排序）
@@ -2434,6 +2705,7 @@
 
         save() {
             Store.set('buttons', buttonsConfig);
+            this.saveTail();
             // 重渲染浮块按钮
             const grid = document.querySelector('.fpcp-qa-grid');
             if (grid && QuickActions.container) QuickActions.renderButtons(grid);
@@ -3155,7 +3427,7 @@
     display: flex; align-items: center; justify-content: center;
 }
 .fpcp-editor-panel {
-    width: min(880px, 94vw); max-height: 86vh; display: flex; flex-direction: column;
+    width: min(1150px, 96vw); max-height: 86vh; display: flex; flex-direction: column;
     background: var(--fpcp-card); border-radius: 12px; overflow: hidden;
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25);
 }
@@ -3165,9 +3437,24 @@
 }
 .fpcp-editor-title { font-size: 16px; font-weight: 700; }
 .fpcp-editor-head-actions { display: flex; gap: 8px; }
-.fpcp-editor-body { display: flex; gap: 14px; padding: 14px 18px; overflow: auto; }
-.fpcp-editor-list { flex: 1.2; min-width: 280px; }
-.fpcp-editor-json { flex: 1; display: flex; flex-direction: column; }
+/* 三列并排、滚动条各自独立（原整体滚动，按钮一多 JSON 框就飞出视野） */
+.fpcp-editor-body { display: flex; gap: 14px; padding: 14px 18px; overflow: hidden; flex: 1; min-height: 0; }
+.fpcp-editor-list { flex: 1.2; min-width: 280px; overflow-y: auto; min-height: 0; padding-right: 4px; }
+.fpcp-editor-json { flex: 1; display: flex; flex-direction: column; min-width: 240px; min-height: 0; }
+.fpcp-editor-tail { flex: 0.85; min-width: 230px; overflow-y: auto; min-height: 0; padding-right: 4px; display: flex; flex-direction: column; gap: 10px; }
+/* 窄屏三列改纵向堆叠，各块仍独立滚动 */
+@media (max-width: 900px) {
+    .fpcp-editor-body { flex-direction: column; overflow-y: auto; }
+    .fpcp-editor-list, .fpcp-editor-json, .fpcp-editor-tail { min-width: 0; max-height: 55vh; }
+}
+/* ---- 小尾巴配置区块 ---- */
+.fpcp-tail-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.fpcp-tail-row input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; flex: none; }
+.fpcp-tail-preview {
+    min-height: 42px; padding: 8px 10px; border: 1px dashed var(--fpcp-border); border-radius: 6px;
+    background: var(--fpcp-subtle); font-size: 12px; font-style: italic; color: inherit;
+    white-space: pre-wrap; word-break: break-all;
+}
 .fpcp-editor-list-title { font-size: 12px; font-weight: 600; color: #888; margin-bottom: 8px; }
 #fpcp-btn-list { display: flex; flex-direction: column; gap: 10px; }
 /* ---- 配置界面快速定位栏 ---- */
@@ -3263,9 +3550,9 @@
     display: flex; flex-direction: column; gap: 8px;
 }
 #fpcp-json-input {
-    flex: 1; min-height: 300px; width: 100%; box-sizing: border-box;
+    flex: 1; min-height: 200px; width: 100%; box-sizing: border-box;
     font-family: Consolas, monospace; font-size: 11.5px; padding: 10px;
-    border: 1px solid var(--fpcp-border); border-radius: 8px; resize: vertical;
+    border: 1px solid var(--fpcp-border); border-radius: 8px; resize: none;
     background: transparent; color: inherit;
 }
 #fpcp-json-status { margin-top: 6px; font-size: 12px; min-height: 16px; }
