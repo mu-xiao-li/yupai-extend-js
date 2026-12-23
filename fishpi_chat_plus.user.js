@@ -32,7 +32,9 @@
 //   不再连坐，处理异常改显性 console.warn；带 TAIL_DEBUG 诊断埋点，链路确认后关闭；
 //   同日按用户纠错定稿引用尾巴语义：保留旧版逻辑「只去掉末尾小尾巴」——撤掉引用块逐层递归剥，
 //   只剥消息末尾那条（任意层级签名「>  」，官方引用包一层的「> >  」同剥），引用体内部/嵌套层级
-//   原样不动；替换分支（剥到了尾巴）无条件换上自己的（旧版 wb_keyword 语义，不做排除检查））
+//   原样不动；替换分支（剥到了尾巴）无条件换上自己的（旧版 wb_keyword 语义，不做排除检查）；
+//   同日再修：包裹原生 fetch 时 .call(this) 触发 Window brand check 抛 Illegal invocation
+//   （表情包一键发送/红包快捷发送全挂）——原 fetch 捕获时即 bind 死真实接收者（优先 unsafeWindow））
 // 2026-11-24 v1.0.10 消息总线合批 rAF→setTimeout（30ms）：rAF 在页面隐藏（切走标签页/最小化）时完全冻结，
 //   hub 停止广播 fpcp:chat-msg，订阅方（消息云）后台收不到消息、浏览器通知必须停留在页面才弹；
 //   改用 setTimeout 后台照常合批广播，本脚本自身各模块（按钮注入等）一并受益
@@ -615,7 +617,14 @@
         targets.push(window);
         let origFetch = null;
         for (const t of targets) {
-            if (t && typeof t.fetch === 'function' && !t.fetch.__fpcpTailHook) { origFetch = t.fetch; break; }
+            if (t && typeof t.fetch === 'function' && !t.fetch.__fpcpTailHook) {
+                // ⚠ 原生 fetch 带 Window brand check（2026-12-23 真机事故：表情包一键发送/红包
+                //   快捷发送全报 Illegal invocation）：裸调用 this=undefined（本脚本严格模式）、
+                //   沙箱代理 window 作 this 都过不了检——捕获时就 bind 死真实接收者
+                //   （targets 顺序保证优先 unsafeWindow=页面真身），转发不再依赖调用方 this
+                origFetch = t.fetch.bind(t);
+                break;
+            }
         }
         if (!origFetch) return;   // 已装过（重复 init）或无可包对象
 
@@ -658,7 +667,7 @@
             } catch (e) {
                 console.warn('[fpcp] 尾巴处理异常', e);   // 显性化，不再静默吞掉
             }
-            return origFetch.call(this, input, init);
+            return origFetch(input, init);
         };
         hooked.__fpcpTailHook = true;
         for (const t of targets) {
